@@ -4,65 +4,38 @@ pytest設定ファイル
 """
 
 import os
+import shutil
 import tempfile
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
-from app import create_app, db
-from app.models import Dividend, Holding, RealizedPnl, Transaction
+import config as app_config
 
-# 本番DBのパス（テスト実行前にバックアップを作成するため）
-PRODUCTION_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "stock_pnl.db"
+# テストは一時フォルダだけを使う。
+# create_app() の後で app.config を書き換えても DB の接続先は変わらないため、
+# どの設定名でアプリを作っても本物の data/ と backups/ に届かないよう、
+# 最初の create_app() より前に設定クラスそのものを差し替える。
+TEST_DIR = Path(tempfile.mkdtemp(prefix="stock_pnl_test_"))
+TEST_DB_URI = f"sqlite:///{(TEST_DIR / 'test.db').as_posix()}"
 
+os.environ["DATABASE_URL"] = TEST_DB_URI
+for _cls in set(app_config.config.values()) | {app_config.Config}:
+    _cls.SQLALCHEMY_DATABASE_URI = TEST_DB_URI
+    _cls.UPLOAD_FOLDER = TEST_DIR / "uploads"
+    _cls.BACKUP_DIR = TEST_DIR / "backups"
+    _cls.AUTO_BACKUP_ENABLED = False
+    _cls.SCREENER_DB_PATH = ""
 
-def _backup_production_db():
-    """
-    テスト実行前に本番DBのバックアップを作成
-
-    テスト中に誤って本番DBを操作してしまった場合に備えて、
-    テスト開始前にバックアップを作成する
-    """
-    if PRODUCTION_DB_PATH.exists():
-        try:
-            from app.utils.backup import create_backup, get_backup_dir
-
-            backup_dir = get_backup_dir()
-            create_backup(PRODUCTION_DB_PATH, backup_dir, prefix="test_safety_backup")
-            print(f"\n[TEST SAFETY] 本番DBのバックアップを作成しました: {backup_dir}")
-        except Exception as e:
-            print(f"\n[TEST SAFETY] バックアップ作成失敗（テストは続行）: {e}")
+from app import create_app, db  # noqa: E402
+from app.models import Dividend, Holding, RealizedPnl, Transaction  # noqa: E402
 
 
-def _verify_test_db_isolation(db_uri):
-    """
-    テスト用DBが本番DBと分離されていることを確認
-
-    Args:
-        db_uri: テスト用のデータベースURI
-
-    Raises:
-        AssertionError: 本番DBに接続しようとした場合
-    """
-    # 本番DBパスを正規化して比較
-    prod_db_str = str(PRODUCTION_DB_PATH).replace("\\", "/").lower()
-
-    # URIからパスを抽出
-    if db_uri.startswith("sqlite:///"):
-        test_db_path = db_uri.replace("sqlite:///", "").replace("\\", "/").lower()
-    else:
-        test_db_path = db_uri.lower()
-
-    # 本番DBへの接続を防止
-    if prod_db_str in test_db_path or "stock_pnl.db" in test_db_path:
-        raise AssertionError(
-            f"テストが本番DBに接続しようとしています！\n"
-            f"テストDB: {db_uri}\n"
-            f"本番DB: {PRODUCTION_DB_PATH}\n"
-            f"テスト設定を確認してください。"
-        )
+def pytest_sessionfinish(session, exitstatus):
+    """テストで作った一時フォルダを消す"""
+    shutil.rmtree(TEST_DIR, ignore_errors=True)
 
 
 @pytest.fixture(scope="session")
@@ -70,45 +43,23 @@ def app():
     """
     テスト用のFlaskアプリケーションを作成
     """
-    # テスト実行前に本番DBのバックアップを作成
-    _backup_production_db()
-
-    # テスト用の一時データベースファイルを作成
-    db_fd, db_path = tempfile.mkstemp()
-
-    # 環境変数でテストモードを明示
     os.environ["TESTING"] = "1"
 
-    # アプリケーションを作成（テスト設定を使用）
     app = create_app("testing")
+    app.config.update({"TESTING": True, "WTF_CSRF_ENABLED": False})
 
-    # テスト用の設定を上書き
-    app.config.update(
-        {
-            "TESTING": True,
-            "SQLALCHEMY_DATABASE_URI": f"sqlite:///{db_path}",
-            "SQLALCHEMY_TRACK_MODIFICATIONS": False,
-            "WTF_CSRF_ENABLED": False,
-            "AUTO_BACKUP_ENABLED": False,
-        }
-    )
-
-    # 本番DBとの分離を確認
-    _verify_test_db_isolation(app.config["SQLALCHEMY_DATABASE_URI"])
-
-    # アプリケーションコンテキストを設定
     with app.app_context():
+        # 実際の接続先が一時DBであることを確かめてから、テーブルを作る
+        assert Path(db.engine.url.database) == TEST_DIR / "test.db"
         db.create_all()
 
     yield app
 
-    # クリーンアップ
-    os.close(db_fd)
-    os.unlink(db_path)
+    with app.app_context():
+        db.session.remove()
+        db.engine.dispose()
 
-    # 環境変数をクリア
-    if "TESTING" in os.environ:
-        del os.environ["TESTING"]
+    os.environ.pop("TESTING", None)
 
 
 @pytest.fixture(scope="function")
