@@ -10,16 +10,16 @@ from app.models import StockMetrics
 
 @pytest.fixture
 def app():
-    """テスト用アプリケーション"""
-    app = create_app()
-    app.config["TESTING"] = True
-    app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///:memory:"
+    """テスト用アプリケーション（DB は conftest.py が用意する一時ファイル）"""
+    app = create_app("testing")
 
     with app.app_context():
+        db.drop_all()
         db.create_all()
         yield app
         db.session.remove()
         db.drop_all()
+        db.engine.dispose()
 
 
 @pytest.fixture
